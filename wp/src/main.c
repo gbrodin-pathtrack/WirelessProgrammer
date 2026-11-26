@@ -201,6 +201,10 @@ static volatile uint32_t lastMessageTime;
 // ESB address for pipe 0, the only pipe used. 0xE7 rather than 0xA_ bytes so the address doesn't continue the preamble's alternating 1010 pattern.
 // Tags pair on the fixed base address, then the session moves to one derived from the tag's seed and both IDs.
 static const uint8_t pairing_base_addr[4] = {0xE7, 0xE7, 0xE7, 0xE7};
+// PAIR_ACK goes to a fixed address only tags listen on. A programmer's FEM reaches other programmers waiting on the
+// pairing address, which would otherwise ESB-ACK its PAIR_ACK whether or not the tag got it. Must match the tag's
+// ESB_PAIR_ACK_BASE_ADDR_0.
+static const uint8_t pair_ack_base_addr[4] = {0xC2, 0xC2, 0xC2, 0xC2};
 static uint8_t session_base_addr[4];
 static const uint8_t *radio_base_addr = pairing_base_addr;
 static const uint8_t addr_prefix[1] = {0xE7};
@@ -677,13 +681,15 @@ static void radio_set_base_address(const uint8_t *addr)
 /*
     Radio send/receive. The programmer sits in PRX and only switches to PTX to send, so the tag's ACKs stay empty.
 */
-static bool radio_send(picofix32UHFTagRX_t *message)
+// Sends to tx_addr, then goes back to receiving on the address it was receiving on.
+static bool radio_send(picofix32UHFTagRX_t *message, const uint8_t *tx_addr)
 {
     struct esb_payload payload = {
         .pipe = 0,
         .noack = false,
     };
     uint16_t length = sizeof(picofix32UHFHeader_t) + message->header.u16length;
+    const uint8_t *rx_addr = radio_base_addr;
     bool sent = false;
 
     picofix_calculate_crc((uint8_t *)message, length);
@@ -693,6 +699,7 @@ static bool radio_send(picofix32UHFTagRX_t *message)
     // Let the ACK for the packet that prompted this (and any retransmissions) go out before leaving PRX.
     k_sleep(K_MSEC(ACK_GRACE_MS));
 
+    radio_base_addr = tx_addr;
     if (esb_switch_mode(ESB_MODE_PRX, ESB_MODE_PTX) == 0) {
         k_sem_reset(&tx_done_sem);
         if (esb_write_payload(&payload) == 0 &&
@@ -701,6 +708,7 @@ static bool radio_send(picofix32UHFTagRX_t *message)
         }
     }
 
+    radio_base_addr = rx_addr;
     if (esb_switch_mode(ESB_MODE_PTX, ESB_MODE_PRX)) {
         LOG_ERR("Failed to return to PRX");
     }
@@ -760,7 +768,7 @@ static bool send_pair_ack(uint32_t tag_id, uint8_t status)
     ack.message.pairAck.u8status = status;
     ack.message.pairAck.u32maxBufferSize = TAG_MESSAGE_MAX_LEN;
 
-    if (!radio_send(&ack)) {
+    if (!radio_send(&ack, pair_ack_base_addr)) {
         LOG_WRN("Tag 0x%08X didn't ACK PAIR_ACK", tag_id);
         return false;
     }
@@ -902,7 +910,7 @@ static bool send_tag_passthrough(const uint8_t *data, uint16_t length)
         message.header.u16length = PASSTHROUGH_CHUNK_LEN;
         memcpy(message.message.blob, data, PASSTHROUGH_CHUNK_LEN);
 
-        if (!radio_send(&message)) {
+        if (!radio_send(&message, session_base_addr)) {
             return false;
         }
 
@@ -920,7 +928,7 @@ static bool send_tag_passthrough(const uint8_t *data, uint16_t length)
     message.header.u8messageType = PICOFIX_V3_BASE_PASSTHROUGH;
     message.header.u16length = length;
     memcpy(message.message.blob, data, length);
-    return radio_send(&message);
+    return radio_send(&message, session_base_addr);
 }
 
 // Forwards each tag message to the PC and the PC's reply to the tag, until the PC sends PASS_THROUGH_DISCONNECT or
