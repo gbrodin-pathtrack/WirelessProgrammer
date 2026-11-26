@@ -29,8 +29,19 @@ static uint32_t programmer_id;
 #define PAIR_STATUS_HOST_PRESENT    0
 #define PAIR_STATUS_NO_HOST         1
 
-// Pass-through chunks fill a whole radio packet after the header, 238 bytes.
-#define PASSTHROUGH_CHUNK_LEN       (PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t))
+// Every packet sent to a tag ends with one byte that isn't part of the message: the dBm the tag's last packet was
+// received at. The tag strips it and reports it back in its keep-alive ping.
+#define LINK_RSSI_LEN               1
+
+// The nRF21540's LNA gain inflates the radio's RSSI sample, so it is taken off to give dBm at the antenna.
+#ifdef CONFIG_MPSL_FEM_NRF21540_RX_GAIN_DB
+#define FEM_RX_GAIN_DB              CONFIG_MPSL_FEM_NRF21540_RX_GAIN_DB
+#else
+#define FEM_RX_GAIN_DB              0
+#endif
+
+// Pass-through chunks fill a whole radio packet after the header and the RSSI byte, 237 bytes.
+#define PASSTHROUGH_CHUNK_LEN       (PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t) - LINK_RSSI_LEN)
 
 // Bench test for the firmware update confirm. After the reboot request (F4) is passed on, the next CONNECT_ACK from the
 // PC is dropped as if its radio send failed, so the rebooted tag has to retry pairing while the PC thinks it is
@@ -181,7 +192,8 @@ BUILD_ASSERT(CONFIG_ESB_MAX_PAYLOAD_LENGTH >= PICOFIX_MAX_PACKET,
 #define TAG_MESSAGE_TIMEOUT_MS      5000    // The tag pings roughly every 2 s, and waits 1 s after PAIR_ACK before its first message.
 #define TAG_CHUNK_TIMEOUT_MS        1000
 #define TAG_CONT_ACK_TIMEOUT_MS     1000
-#define PC_REPLY_TIMEOUT_MS         800     // The tag only listens for 1 s after sending, so a later reply is useless.
+#define PC_REPLY_TIMEOUT_MS         1000    // nRF54L15 tags listen for 1.3 s after sending, so a later reply is useless.
+                                            // CC1120 tags only listen for 1 s, so a reply after ~800 ms misses them.
 #define PC_LINK_TIMEOUT_MS          2000
 #define ESB_TX_TIMEOUT_MS           100     // Covers every retransmission.
 #define IDLE_SERVICE_SLICE_MS       10      // How often blocking waits answer PAIR_INIT.
@@ -681,6 +693,17 @@ static void radio_set_base_address(const uint8_t *addr)
 /*
     Radio send/receive. The programmer sits in PRX and only switches to PTX to send, so the tag's ACKs stay empty.
 */
+static int8_t tag_rssi_dbm;
+
+// Records the dBm a tag's packet was received at, for the RSSI byte of the next packet sent to it. ESB gives the radio's
+// RSSI sample as a positive number meaning -dBm.
+static void record_tag_rssi(const struct esb_payload *packet)
+{
+    int dbm = -(int)(uint8_t)packet->rssi - FEM_RX_GAIN_DB;
+
+    tag_rssi_dbm = (int8_t)MAX(dbm, INT8_MIN);
+}
+
 // Sends to tx_addr, then goes back to receiving on the address it was receiving on.
 static bool radio_send(picofix32UHFTagRX_t *message, const uint8_t *tx_addr)
 {
@@ -692,9 +715,16 @@ static bool radio_send(picofix32UHFTagRX_t *message, const uint8_t *tx_addr)
     const uint8_t *rx_addr = radio_base_addr;
     bool sent = false;
 
+    if (length + LINK_RSSI_LEN > sizeof(payload.data)) {
+        LOG_ERR("Message to tag too long, %u bytes", length);
+        return false;
+    }
+
     picofix_calculate_crc((uint8_t *)message, length);
-    payload.length = length;
     memcpy(payload.data, message, length);
+    // After the CRC, which only covers the message.
+    payload.data[length] = (uint8_t)tag_rssi_dbm;
+    payload.length = length + LINK_RSSI_LEN;
 
     // Let the ACK for the packet that prompted this (and any retransmissions) go out before leaving PRX.
     k_sleep(K_MSEC(ACK_GRACE_MS));
@@ -746,6 +776,7 @@ static const picofix32UHFTagTX_t *receive_from_tag(struct esb_payload *packet, u
         if (message != NULL &&
             message->header.u32senderID == session_tag_id &&
             message->header.u32receiverID == programmer_id) {
+            record_tag_rssi(packet);
             return message;
         }
         LOG_WRN("Ignoring packet that isn't from the session tag");
@@ -793,6 +824,8 @@ static void service_radio_idle(void)
         }
 
         uint32_t tag_id = message->header.u32senderID;
+
+        record_tag_rssi(&packet);
 
         if (programmer_state != WAIT_FOR_TAG_PAIR) {
             LOG_INF("Tag 0x%08X refused, no PC connected", tag_id);
@@ -1063,7 +1096,7 @@ int main(void)
             serialTXBuffer.header.u16messageType = SERIAL_TX_PAIR_REQUEST;
             serialTXBuffer.header.u16length = SERIAL_TX_PAIR_REQUEST_LEN;
             serialTXBuffer.pairRequest.u8devType = 1;
-            serialTXBuffer.pairRequest.u8requestedBaud = SERIAL_BAUD_1M;
+            serialTXBuffer.pairRequest.u8requestedBaud = SERIAL_BAUD_115200;// SERIAL_BAUD_1M;
 
             serial_transmit_packet();
 
