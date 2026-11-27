@@ -29,10 +29,6 @@ static uint32_t programmer_id;
 #define PAIR_STATUS_HOST_PRESENT    0
 #define PAIR_STATUS_NO_HOST         1
 
-// Every packet sent to a tag ends with one byte that isn't part of the message: the dBm the tag's last packet was
-// received at. The tag strips it and reports it back in its keep-alive ping.
-#define LINK_RSSI_LEN               1
-
 // The nRF21540's LNA gain inflates the radio's RSSI sample, so it is taken off to give dBm at the antenna.
 #ifdef CONFIG_MPSL_FEM_NRF21540_RX_GAIN_DB
 #define FEM_RX_GAIN_DB              CONFIG_MPSL_FEM_NRF21540_RX_GAIN_DB
@@ -40,8 +36,8 @@ static uint32_t programmer_id;
 #define FEM_RX_GAIN_DB              0
 #endif
 
-// Pass-through chunks fill a whole radio packet after the header and the RSSI byte, 237 bytes.
-#define PASSTHROUGH_CHUNK_LEN       (PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t) - LINK_RSSI_LEN)
+// Pass-through chunks fill a whole radio packet after the header, 238 bytes.
+#define PASSTHROUGH_CHUNK_LEN       (PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t))
 
 // Bench test for the firmware update confirm. After the reboot request (F4) is passed on, the next CONNECT_ACK from the
 // PC is dropped as if its radio send failed, so the rebooted tag has to retry pairing while the PC thinks it is
@@ -695,7 +691,7 @@ static void radio_set_base_address(const uint8_t *addr)
 */
 static int8_t tag_rssi_dbm;
 
-// Records the dBm a tag's packet was received at, for the RSSI byte of the next packet sent to it. ESB gives the radio's
+// Records the dBm a tag's packet was received at, for the next pass-through message sent to it. ESB gives the radio's
 // RSSI sample as a positive number meaning -dBm.
 static void record_tag_rssi(const struct esb_payload *packet)
 {
@@ -715,16 +711,14 @@ static bool radio_send(picofix32UHFTagRX_t *message, const uint8_t *tx_addr)
     const uint8_t *rx_addr = radio_base_addr;
     bool sent = false;
 
-    if (length + LINK_RSSI_LEN > sizeof(payload.data)) {
+    if (length > sizeof(payload.data)) {
         LOG_ERR("Message to tag too long, %u bytes", length);
         return false;
     }
 
     picofix_calculate_crc((uint8_t *)message, length);
     memcpy(payload.data, message, length);
-    // After the CRC, which only covers the message.
-    payload.data[length] = (uint8_t)tag_rssi_dbm;
-    payload.length = length + LINK_RSSI_LEN;
+    payload.length = length;
 
     // Let the ACK for the packet that prompted this (and any retransmissions) go out before leaving PRX.
     k_sleep(K_MSEC(ACK_GRACE_MS));
@@ -938,10 +932,19 @@ static bool send_tag_passthrough(const uint8_t *data, uint16_t length)
     message.header.u32senderID = programmer_id;
     message.header.u32receiverID = session_tag_id;
 
+    // The PC leaves a placeholder in its pass-through header for the dBm the tag's last packet was received at, which
+    // the tag reports back in its keep-alive ping. Only the first packet starts with that header, in any later one
+    // the same bytes are part of the message.
+    bool first_packet = true;
+
     while (length > PASSTHROUGH_CHUNK_LEN) {
         message.header.u8messageType = PICOFIX_V3_BASE_PASSTHROUGH_CONT;
         message.header.u16length = PASSTHROUGH_CHUNK_LEN;
-        memcpy(message.message.blob, data, PASSTHROUGH_CHUNK_LEN);
+        memcpy(&message.message.basePassThrough, data, PASSTHROUGH_CHUNK_LEN);
+        if (first_packet) {
+            message.message.basePassThrough.header.i8baseRSSI = tag_rssi_dbm;
+            first_packet = false;
+        }
 
         if (!radio_send(&message, session_base_addr)) {
             return false;
@@ -960,7 +963,10 @@ static bool send_tag_passthrough(const uint8_t *data, uint16_t length)
 
     message.header.u8messageType = PICOFIX_V3_BASE_PASSTHROUGH;
     message.header.u16length = length;
-    memcpy(message.message.blob, data, length);
+    memcpy(&message.message.basePassThrough, data, length);
+    if (first_packet && (length >= sizeof(picofixV3_passThroughReceiveHeader_t))) {
+        message.message.basePassThrough.header.i8baseRSSI = tag_rssi_dbm;
+    }
     return radio_send(&message, session_base_addr);
 }
 

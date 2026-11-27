@@ -83,10 +83,23 @@ typedef union picofix32UHF_tagTXMessage_t {
     uint8_t blob[PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t)];
 } picofix32UHF_tagTXMessage_t;
 
+typedef struct picofixV3_passThroughReceiveHeader_t {
+    uint16_t u16senderType;
+    uint16_t u16command;
+    uint16_t u16length;
+    int8_t i8baseRSSI;
+    uint8_t padding;
+} picofixV3_passThroughReceiveHeader_t;
+
+typedef struct picofix32UHF_basePassThrough_t {
+    picofixV3_passThroughReceiveHeader_t header;
+    uint8_t blob[PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t) - sizeof(picofixV3_passThroughReceiveHeader_t)];
+} picofix32UHF_basePassThrough_t;
+
 typedef union picofix32UHF_tagRXMessage_t {
     picofix32UHF_dataResponseContinue dataResponseContinue;
     picofix32UHF_pairAck_t pairAck;
-    uint8_t blob[PICOFIX_MAX_PACKET - sizeof(picofix32UHFHeader_t)];
+    picofix32UHF_basePassThrough_t basePassThrough;
 } picofix32UHF_tagRXMessage_t;
 
 typedef struct picofix32UHFTagTX_t {
