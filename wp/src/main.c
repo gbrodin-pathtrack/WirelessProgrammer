@@ -1102,7 +1102,7 @@ int main(void)
             serialTXBuffer.header.u16messageType = SERIAL_TX_PAIR_REQUEST;
             serialTXBuffer.header.u16length = SERIAL_TX_PAIR_REQUEST_LEN;
             serialTXBuffer.pairRequest.u8devType = 1;
-            serialTXBuffer.pairRequest.u8requestedBaud = SERIAL_BAUD_115200;// SERIAL_BAUD_1M;
+            serialTXBuffer.pairRequest.u8requestedBaud = SERIAL_BAUD_1M;
 
             serial_transmit_packet();
 
